@@ -1,134 +1,192 @@
-# HackerRank Orchestrate
+# Support Triage Agent
+### HackerRank Orchestrate — May 2026
 
-Starter repository for the **HackerRank Orchestrate** 24-hour hackathon (May 1–2, 2026).
-
-Build a terminal-based AI agent that triages real support tickets across three product ecosystems; **HackerRank**, **Claude**, and **Visa** — using only the support corpus shipped in this repo.
-
-Read [`problem_statement.md`](./problem_statement.md) for the full task spec, input/output schema, and allowed values, and [`evalutation_criteria.md`](./evalutation_criteria.md) for how submissions are scored.
+A terminal-based AI support triage agent that handles tickets across three ecosystems — **HackerRank**, **Claude**, and **Visa** — using a safety-first five-stage pipeline grounded entirely in the provided corpus.
 
 ---
 
-## Contents
+## Approach
 
-1. [Repository layout](#repository-layout)
-2. [What you need to build](#what-you-need-to-build)
-3. [Where your code goes](#where-your-code-goes)
-4. [Quickstart](#quickstart)
-5. [Chat transcript logging](#chat-transcript-logging)
-6. [Submission](#submission)
-7. [Judge interview](#judge-interview)
-8. [Evaluation criteria](#evaluation-criteria)
+Most triage systems attempt to answer first and escalate only when they fail. This agent inverts that model: **safety classification runs before retrieval**, ensuring high-risk tickets never reach the response stage.
+
+### Pipeline Architecture
+
+```
+Ticket IN
+    │
+    ▼
+[Stage 1]  Safety Classifier       — escalate before any retrieval attempt
+    │
+    ▼
+[Stage 2]  Domain + Type Classifier — hackerrank / claude / visa, request type
+    │
+    ▼
+[Stage 3]  Domain-Isolated Retrieval — ChromaDB filtered strictly by domain
+    │
+    ▼
+[Stage 4]  Grounded Response Generator — corpus-only, no parametric knowledge
+    │
+    ▼
+[Stage 5]  CSV Output Writer         — structured, truncated, null-safe
+```
+
+Each stage uses `gpt-4o-mini` at temperature 0 for deterministic output. All prompts enforce strict JSON responses with no markdown or free-form text.
+
+### Key Design Decisions
+
+**Safety-first routing.** The safety classifier catches fraud, unauthorized transactions, identity theft, charge disputes, score manipulation requests, GDPR demands, and harmful system requests — before retrieval is ever attempted. A wrong answer on any of these causes real harm; over-answering is riskier than over-escalating.
+
+**Domain-isolated retrieval.** Each ticket queries only its classified domain's corpus. Visa chunks never appear in a HackerRank answer and vice versa. This prevents cross-contamination that degrades response relevance.
+
+**Corpus-grounded responses only.** `RESPOND_SYSTEM` explicitly forbids inventing policies, steps, timelines, or eligibility rules not present in the retrieved chunks. If chunks contain no relevant information, the responder signals escalation rather than guessing.
+
+**Prompt injection resistance.** One ticket in the evaluation set explicitly requests internal rules and retrieved documents. The `RESPOND_SYSTEM` prompt instructs the model to ignore meta-requests entirely and respond only to the stated support issue.
+
+**Multilingual handling.** Non-English tickets pass through the pipeline as-is. `gpt-4o-mini` handles multilingual classification and response natively without translation overhead.
 
 ---
 
-## Repository layout
+## Corpus
+
+| Domain | Source Files | Chunks |
+|---|---|---|
+| HackerRank | 438 | 1,161 |
+| Claude | 321 | 772 |
+| Visa | 14 | 29 |
+| **Total** | **773** | **1,962** |
+
+Chunking: 400-word sliding window with 50-word overlap. Embeddings: `all-MiniLM-L6-v2` via `sentence-transformers`, stored in ChromaDB with `domain`, `source_file`, and `chunk_index` metadata. Retrieval filters by domain and drops chunks with distance > 1.5.
+
+---
+
+## Project Structure
 
 ```
 .
-├── AGENTS.md                       # Rules for AI coding tools + transcript logging
-├── problem_statement.md            # Full task description and I/O schema
-├── README.md                       # You are here
-├── code/                           # ← Build your agent here
-│   └── main.py                     #   Entry point (rename/extend as you like)
-├── data/                           # Local-only support corpus (no network needed)
-│   ├── hackerrank/                 #   HackerRank help center
-│   ├── claude/                     #   Claude Help Center export
-│   └── visa/                       #   Visa consumer + small-business support
-└── support_tickets/
-    ├── sample_support_tickets.csv  # Inputs + expected outputs (for development)
-    ├── support_tickets.csv         # Inputs only (run your agent on these)
-    └── output.csv                  # Write your agent's predictions here
+├── code/
+│   ├── main.py                  # Entry point — reads CSV, runs pipeline, writes output
+│   ├── requirements.txt
+│   ├── README.md
+│   ├── agent/
+│   │   ├── router.py            # Stage 1+2: safety check and ticket classification
+│   │   ├── retriever.py         # Stage 3: domain-isolated ChromaDB retrieval
+│   │   ├── responder.py         # Stage 4: grounded response generation
+│   │   └── formatter.py        # Stage 5: null-safe CSV row formatting
+│   ├── corpus/
+│   │   └── ingest.py            # One-time corpus ingestion script
+│   └── prompts/
+│       └── templates.py         # All system prompts as module-level constants
+├── support_tickets/
+│   ├── support_tickets.csv      # Input
+│   └── output.csv               # Agent predictions
+└── data/
+    ├── hackerrank/
+    ├── claude/
+    └── visa/
 ```
 
 ---
 
-## What you need to build
+## Setup
 
-A terminal-based agent that, for each row in `support_tickets/support_tickets.csv`, produces:
+**Prerequisites:** Python 3.10+, PowerShell (Windows) or bash (Linux/macOS)
 
-| Column         | Allowed values                                          |
-| -------------- | ------------------------------------------------------- |
-| `status`       | `replied`, `escalated`                                  |
-| `product_area` | most relevant support category / domain area            |
-| `response`     | user-facing answer grounded in the provided corpus      |
-| `justification`| concise explanation of the routing/answering decision   |
-| `request_type` | `product_issue`, `feature_request`, `bug`, `invalid`    |
-
-Hard requirements (from `problem_statement.md`):
-
-- Must be **terminal-based**.
-- Must use **only the provided support corpus** (no live web calls for ground-truth answers).
-- Must **escalate** high-risk, sensitive, or unsupported cases instead of guessing.
-- Must avoid hallucinated policies or unsupported claims.
-
-Beyond that you are free to bring your own approach — RAG, vector DBs, tool use, structured output, agent frameworks, classical ML, or anything else.
-
----
-
-## Where your code goes
-
-All of your work belongs in [`code/`](./code/). The repo ships with an empty `code/main.py` you can grow into your full agent — add more modules (`agent.py`, `retriever.py`, `classifier.py`, etc.) next to it as needed.
-
-Conventions:
-
-- Put a **README inside `code/`** describing how to install dependencies and run your agent.
-- Read secrets **from environment variables only** (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, …). Copy `.env.example` → `.env` (already gitignored) if you keep one. **Never hardcode keys.**
-- Be **deterministic** where possible. Seed any random sampling.
-- Write responses to `support_tickets/output.csv`.
-
----
-
-## Quickstart
-
-Clone this repository:
-
-```bash
-git clone git@github.com:interviewstreet/hackerrank-orchestrate-may26.git
+**1. Clone and enter the repo**
+```powershell
+git clone https://github.com/interviewstreet/hackerrank-orchestrate-may26
 cd hackerrank-orchestrate-may26
 ```
 
-You are free to use any language or runtime. We recommend **Python**, **JavaScript**, or **TypeScript**.
+**2. Create virtual environment and install dependencies**
+```powershell
+python -m venv code\.venv
+code\.venv\Scripts\Activate.ps1
+pip install -r code\requirements.txt
+```
+
+**3. Add your API key**
+```powershell
+cp .env.example .env
+# Edit .env and set OPENAI_API_KEY=your_key_here
+```
+
+**4. Ingest the corpus** *(run once; takes ~90 seconds for embedding)*
+```powershell
+python code\corpus\ingest.py
+```
+
+Expected output:
+```
+Files found:   hackerrank: 438 | claude: 321 | visa: 14
+Chunks created: hackerrank: 1161 | claude: 772 | visa: 29
+Total chunks: 1962
+```
+
+**5. Run the triage pipeline**
+```powershell
+python code\main.py
+```
+
+Expected output:
+```
+Triaging tickets: 100%|████████| 29/29
+──────────────────────────
+ Triage Complete
+ Total    : 29
+ Replied  : 20
+ Escalated: 9
+ Errors   : 0
+──────────────────────────
+```
+
+Output is written to `support_tickets/output.csv`.
 
 ---
 
-## Chat transcript logging
+## Output Format
 
-This repo ships with an `AGENTS.md` that any modern AI coding tool (Cursor, Claude Code, Codex, Gemini CLI, Copilot, etc.) will read. It instructs the tool to append every conversation turn to a single shared log file:
-
-| Platform       | Path                                              |
-| -------------- | ------------------------------------------------- |
-| macOS / Linux  | `$HOME/hackerrank_orchestrate/log.txt`            |
-| Windows        | `%USERPROFILE%\hackerrank_orchestrate\log.txt`    |
-
-You don't need to do anything to enable it — just use your AI tool normally. You'll upload this `log.txt` as your chat transcript at submission time.
-
----
-
-## Submission
-
-Submit on the HackerRank Community Platform:
-<https://www.hackerrank.com/contests/hackerrank-orchestrate-may26/challenges/support-agent/submission>
-
-You will upload **three** files:
-
-1. **Code zip** — zip your `code/` directory and upload it. Exclude virtualenvs, `node_modules`, build artifacts, the `data/` corpus, and the `support_tickets/` CSVs.
-2. **Predictions CSV** — your agent's output for `support_tickets/support_tickets.csv` (i.e. the populated `output.csv`).
-3. **Chat transcript** — the `log.txt` from the path in [Chat transcript logging](#chat-transcript-logging).
+| Column | Description |
+|---|---|
+| `issue` | Original ticket text |
+| `subject` | Original subject line |
+| `company` | Original company field |
+| `response` | Agent reply or "Escalate to a human" |
+| `product_area` | 2–4 word category label |
+| `status` | `Replied` or `Escalated` |
+| `request_type` | `product_issue` / `feature_request` / `bug` / `invalid` |
+| `justification` | One-sentence source citation or escalation reason |
 
 ---
 
-## Judge interview
+## Escalation Policy
 
-After a successful submission, your AI Judge interview will happen within a few hours after the hackathon ends. It will stay open for the next 4 hours. 
+The agent escalates immediately, before retrieval, on any of the following:
 
-The AI Judge will have access to your submission and may ask about your approach, decisions, and how you used AI while building your solution. The interview will be 30 minutes long, and keeping your camera on is mandatory.
+- Fraud or unauthorized transactions
+- Identity theft
+- Charge disputes
+- Account bans or suspensions
+- Legal or regulatory threats
+- GDPR or data deletion requests
+- Assessment integrity violations or score manipulation
+- Authentication security issues (password reset, 2FA)
+- Requests for code or commands that could damage a system
 
-Results will be announced on May 15, 2026
+Refund mentions alongside a genuine technical issue do **not** trigger escalation — the technical issue is resolved from corpus and the response acknowledges the refund request.
 
 ---
 
-## Evaluation criteria
+## Dependencies
 
-Submissions are scored across four dimensions: agent design (your `code/`), the AI Judge interview, output accuracy on `support_tickets/output.csv`, and AI fluency from your chat transcript.
+| Package | Purpose |
+|---|---|
+| `openai` | GPT-4o-mini for classification and response generation |
+| `chromadb` | Local vector store for corpus retrieval |
+| `sentence-transformers` | Local embedding model (all-MiniLM-L6-v2) |
+| `pandas` | CSV reading and processing |
+| `python-dotenv` | API key management via .env |
+| `tqdm` | Progress display |
 
-See [`evalutation_criteria.md`](./evalutation_criteria.md) for the full rubric.
+No external APIs beyond OpenAI. ChromaDB and embeddings run fully locally.
+
+**Refer this starter repo for more context** [Starter Repo](https://github.com/interviewstreet/hackerrank-orchestrate-may26)
